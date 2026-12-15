@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DST in WASM</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6862; --line: #e6e3dc;
+    --accent: #e8590c; --ok: #2b8a3e; --bad: #c92a2a; --cell: #f1efe9;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #151413; --panel: #1e1d1b; --ink: #ecebe7; --muted: #9b978f; --line: #2f2d2a;
+            --accent: #ff8a3d; --ok: #51cf66; --bad: #ff6b6b; --cell: #2a2826; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 20px; max-width: 70ch; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 12px; }
+  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; align-items: end; }
+  label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+  input[type=number] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); width: 100%; }
+  .check { display: flex; gap: 6px; align-items: center; color: var(--ink); font-size: 14px; padding-bottom: 6px; }
+  button { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 6px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); padding: 3px 10px; font-weight: 500; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  .bar { height: 6px; background: var(--cell); border-radius: 3px; overflow: hidden; margin-bottom: 14px; }
+  .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(46px, 1fr)); gap: 4px; }
+  .cell { aspect-ratio: 1; border-radius: 4px; background: var(--cell); position: relative; font-size: 10px;
+          display: grid; place-items: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .cell.bad { outline: 2px solid var(--bad); color: var(--bad); font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .scroll { max-height: 300px; overflow: auto; }
+  code, pre { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 12px; overflow: auto; max-height: 520px; margin: 0; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .hl { background: color-mix(in srgb, var(--bad) 18%, transparent); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Deterministic simulation testing on Durable Objects</h1>
+  <p class="sub">A 31&nbsp;KB WASM module with <b>zero imports</b> simulates 5 Raft-style nodes, a lossy network,
+    crashing disks and clocks, all derived from one seed. Each Durable Object explores its own slice of seeds.
+    The invariant: never two leaders in one term. A bug is planted: <code>voted_for</code> isn't fsynced.</p>
+
+  <section>
+    <h2>New campaign</h2>
+    <form id="f">
+      <label>Seeds <input type="number" name="totalSeeds" value="200000" min="1"></label>
+      <label>Durable Objects (≤40) <input type="number" name="parallelism" value="32" min="1" max="40"></label>
+      <label>Seeds per call <input type="number" name="chunk" value="2000" min="1"></label>
+      <label>Start seed <input type="number" name="startSeed" value="0" min="0"></label>
+      <label class="check"><input type="checkbox" name="fixed"> Apply the fix (fsync vote)</label>
+      <button>Run</button>
+    </form>
+  </section>
+
+  <section id="run" hidden>
+    <h2 id="title">Campaign</h2>
+    <div class="bar"><i id="bar"></i></div>
+    <div class="stats" id="stats"></div>
+    <h2>Explorers (seeds run · failures found)</h2>
+    <div class="grid" id="grid"></div>
+  </section>
+
+  <section id="fails" hidden>
+    <h2>Failing seeds</h2>
+    <div class="scroll"><table><thead><tr><th>Seed</th><th>Found by</th><th>Steps</th><th>Trace hash</th><th>Replayed elsewhere</th><th></th></tr></thead><tbody id="ft"></tbody></table></div>
+  </section>
+
+  <section id="replay" hidden>
+    <h2>Replay</h2>
+    <div class="row" id="rmeta"></div>
+    <pre id="trace"></pre>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => Number(n).toLocaleString();
+let timer, current;
+
+$("f").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const body = Object.fromEntries([...fd].map(([k, v]) => [k, k === "fixed" ? true : Number(v)]));
+  const res = await fetch("/api/campaigns", { method: "POST", body: JSON.stringify(body) });
+  const { id } = await res.json();
+  location.hash = id;
+};
+
+window.onhashchange = () => watch(location.hash.slice(1));
+if (location.hash) watch(location.hash.slice(1));
+
+function watch(id) {
+  clearTimeout(timer);
+  current = id;
+  if (id) poll(id);
+}
+
+async function poll(id) {
+  const res = await fetch(`/api/campaigns/${id}`);
+  if (id !== current) return;
+  if (!res.ok) return;
+  const s = await res.json();
+  render(s);
+  if (!s.done) timer = setTimeout(() => poll(id), 700);
+}
+
+function render(s) {
+  $("run").hidden = false;
+  $("title").textContent = `Campaign ${s.id}${s.fixed ? " (fixed)" : ""} · ${s.done ? "done" : "running"}`;
+  $("bar").style.width = `${(100 * s.seedsDone / s.totalSeeds).toFixed(1)}%`;
+  const stat = (v, l, cls = "") => `<div class="stat"><b class="${cls}">${v}</b><span>${l}</span></div>`;
+  $("stats").innerHTML =
+    stat(`${fmt(s.seedsDone)} / ${fmt(s.totalSeeds)}`, "seeds explored") +
+    stat(fmt(s.failureCount), "failing seeds", s.failureCount ? "bad" : "ok") +
+    stat(fmt(s.seedsPerSec), "seeds / sec") +
+    stat(`${(s.steps / 1e6).toFixed(1)}M`, "simulated events") +
+    stat(`${s.elapsedSec.toFixed(1)}s`, `wall clock · ${s.waves} waves`) +
+    stat(fmt(s.errors), "DO errors (retried)", s.errors ? "bad" : "");
+  $("grid").innerHTML = s.perExplorer.map((p, k) =>
+    `<div class="cell ${p.fails ? "bad" : ""}" title="Explorer ${s.id}/${k}: ${fmt(p.seeds)} seeds, ${p.fails} failures">${p.fails || (p.seeds ? fmt(Math.round(p.seeds / 1000)) + "k" : "")}</div>`).join("");
+  $("fails").hidden = s.failures.length === 0;
+  $("ft").innerHTML = s.failures.map((f) => {
+    const rep = f.replay_hash == null ? '<span class="muted">-</span>'
+      : f.replay_hash === f.hash ? '<span class="ok">identical ✓</span>' : '<span class="bad">DIVERGED ✗</span>';
+    return `<tr><td>${f.seed}</td><td>#${f.explorer}</td><td>${fmt(f.steps)}</td><td><code>${f.hash}</code></td><td>${rep}</td>
+      <td><button class="ghost" onclick="replay(${f.seed}, ${s.maxTime}, ${s.fixed})">Replay</button></td></tr>`;
+  }).join("");
+}
+
+async function replay(seed, maxTime, fixed) {
+  const qs = (on) => `/api/replay?seed=${seed}&maxTime=${maxTime}&fixed=${fixed ? 1 : 0}&on=${on}`;
+  const [a, b] = await Promise.all([fetch(qs("replay-a")).then((r) => r.json()), fetch(qs("replay-b")).then((r) => r.json())]);
+  $("replay").hidden = false;
+  $("rmeta").innerHTML = `seed <b>${seed}</b> · ${a.failed ? '<span class="bad">violation</span>' : '<span class="ok">passes</span>'}
+    · ${fmt(a.steps)} events · two separate Durable Objects: <code>${a.hash}</code> vs <code>${b.hash}</code>
+    ${a.hash === b.hash ? '<span class="ok">identical ✓</span>' : '<span class="bad">diverged ✗</span>'}
+    <button class="ghost" onclick="replay(${seed}, ${maxTime}, ${!fixed})">Replay ${fixed ? "without" : "with"} fix</button>`;
+  const esc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  $("trace").innerHTML = a.trace.split("\n").map((l) => {
+    const e = esc(l);
+    return /VIOLATED|CRASHES|restarts|LEADER/.test(l) ? `<span class="${/VIOLATED/.test(l) ? "hl" : ""}"><b>${e}</b></span>` : e;
+  }).join("\n");
+  $("replay").scrollIntoView({ behavior: "smooth" });
+}
+</script>
+</body>
+</html>
