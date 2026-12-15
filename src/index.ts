@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import unkernelModule from "./unkernel.wasm?module";
 import dashboard from "./dashboard.html?raw";
+import { parseCampaign, parseReplay, type CampaignConfig } from "./params.ts";
+import {
+  initialState, isFinal, plan, settle, statusOf,
+  type ChunkResult, type Failure, type ReplayResult, type SchedulerState, type Wave, type WaveResults,
+} from "./scheduler.ts";
 
 // ---------- the unkernel: a zero-import WASM module ----------
 type Unkernel = {
@@ -24,9 +29,7 @@ function instantiate(): Unkernel {
 // WASM i64 arrives as a signed BigInt; show it as the u64 the module computed.
 const hex = (h: bigint) => BigInt.asUintN(64, h).toString(16).padStart(16, "0");
 
-export type Failure = { seed: number; hash: string; steps: number };
-export type ChunkResult = { ran: number; failures: Failure[]; steps: number };
-export type Replay = { seed: number; failed: boolean; hash: string; steps: number; trace: string };
+export type Trace = ReplayResult & { seed: number; trace: string };
 
 // ---------- Explorer: one shard of the state-space search ----------
 export class Explorer extends DurableObject<Env> {
@@ -45,10 +48,10 @@ export class Explorer extends DurableObject<Env> {
       steps += vm.steps();
       if (failed) failures.push({ seed: s, hash: hex(vm.trace_hash()), steps: vm.steps() });
     }
-    return { ran: count, failures, steps };
+    return { failures, steps };
   }
 
-  replay(seed: number, maxTime: number, fixed: boolean): Replay {
+  replay(seed: number, maxTime: number, fixed: boolean): Trace {
     const vm = this.vm;
     const failed = vm.run(BigInt(seed), maxTime, VERBOSE | (fixed ? FIXED : 0)) === 1;
     const bytes = new Uint8Array(vm.memory.buffer, vm.trace_ptr(), vm.trace_len());
@@ -63,164 +66,111 @@ export class Explorer extends DurableObject<Env> {
 }
 
 // ---------- Campaign: fans chunks of seeds out to many Explorers ----------
-export type CampaignConfig = {
-  totalSeeds: number;
-  startSeed: number;
-  chunk: number; // seeds per Explorer call
-  parallelism: number; // Explorers running at once (one wave)
-  maxTime: number; // simulated ms per run
-  fixed: boolean;
-};
-
-type State = CampaignConfig & {
+type Saved = {
   id: string;
-  nextChunk: number;
-  retry: number[];
-  seedsDone: number;
-  steps: number;
-  errors: number;
-  waves: number;
   startedAt: number;
   finishedAt: number | null;
-  perExplorer: { seeds: number; fails: number }[];
-  lastError: string | null;
+  scheduler: SchedulerState;
 };
 
-const MAX_PARALLELISM = 40; // stays under the Free plan's 50 subrequests per invocation
-const MAX_LISTED = 200;
-const VERIFY = 5;
-
 export class Campaign extends DurableObject<Env> {
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env);
-    ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS failures (
-        seed INTEGER PRIMARY KEY, hash TEXT, steps INTEGER, explorer INTEGER,
-        replay_hash TEXT, replay_explorer TEXT
-      )`);
+  #alarmRunning = false;
+
+  #load() {
+    return this.ctx.storage.kv.get<Saved>("campaign");
   }
 
-  async start(id: string, cfg: CampaignConfig) {
-    const parallelism = Math.max(1, Math.min(MAX_PARALLELISM, cfg.parallelism));
-    const state: State = {
-      ...cfg,
-      parallelism,
-      id,
-      nextChunk: 0,
-      retry: [],
-      seedsDone: 0,
-      steps: 0,
-      errors: 0,
-      waves: 0,
-      startedAt: Date.now(),
-      finishedAt: null,
-      perExplorer: Array.from({ length: parallelism }, () => ({ seeds: 0, fails: 0 })),
-      lastError: null,
-    };
-    await this.ctx.storage.put("state", state);
+  async start(id: string, config: CampaignConfig) {
+    const saved: Saved = { id, startedAt: Date.now(), finishedAt: null, scheduler: initialState(config) };
+    this.ctx.storage.kv.put("campaign", saved);
     await this.ctx.storage.setAlarm(Date.now());
   }
 
-  explorer(name: string) {
-    return this.ctx.exports.Explorer.getByName(name);
-  }
-
   async alarm() {
-    const s = (await this.ctx.storage.get<State>("state"))!;
-    const totalChunks = Math.ceil(s.totalSeeds / s.chunk);
-
-    // Dispatch one wave: up to `parallelism` chunks, each to its own Explorer.
-    const jobs: { chunk: number; k: number }[] = [];
-    for (let k = 0; k < s.parallelism; k++) {
-      const chunk = s.retry.shift() ?? (s.nextChunk < totalChunks ? s.nextChunk++ : undefined);
-      if (chunk === undefined) break;
-      jobs.push({ chunk, k });
+    this.#alarmRunning = true;
+    try {
+      await this.#step();
+    } finally {
+      this.#alarmRunning = false;
     }
-
-    if (jobs.length > 0) {
-      const results = await Promise.allSettled(
-        jobs.map(({ chunk, k }) => {
-          const start = s.startSeed + chunk * s.chunk;
-          const count = Math.min(s.chunk, s.totalSeeds - chunk * s.chunk);
-          return this.explorer(`${s.id}/${k}`).explore(start, count, s.maxTime, s.fixed);
-        }),
-      );
-      results.forEach((r, i) => {
-        const { chunk, k } = jobs[i];
-        if (r.status === "rejected") {
-          s.errors++;
-          s.lastError = String(r.reason).slice(0, 300);
-          if (s.errors < 50) s.retry.push(chunk);
-          return;
-        }
-        s.seedsDone += r.value.ran;
-        s.steps += r.value.steps;
-        s.perExplorer[k].seeds += r.value.ran;
-        s.perExplorer[k].fails += r.value.failures.length;
-        for (const f of r.value.failures) {
-          this.ctx.storage.sql.exec(
-            "INSERT OR IGNORE INTO failures (seed, hash, steps, explorer) VALUES (?, ?, ?, ?)",
-            f.seed, f.hash, f.steps, k,
-          );
-        }
-      });
-      s.waves++;
-    }
-
-    const done = s.nextChunk >= totalChunks && s.retry.length === 0;
-    if (done) {
-      await this.verifyDeterminism(s);
-      s.finishedAt = Date.now();
-    }
-    await this.ctx.storage.put("state", s);
-    if (!done) await this.ctx.storage.setAlarm(Date.now());
   }
 
-  // Re-run the first few failing seeds on a *different* Explorer (fresh WASM
-  // instance, likely another machine) and check the trace hash is identical.
-  async verifyDeterminism(s: State) {
-    const rows = this.ctx.storage.sql
-      .exec<{ seed: number }>("SELECT seed FROM failures ORDER BY seed LIMIT ?", VERIFY)
-      .toArray();
-    const name = `${s.id}/verify`;
-    const replays = await Promise.all(
-      rows.map((r) => this.explorer(name).replay(r.seed, s.maxTime, s.fixed)),
-    );
-    for (const r of replays) {
-      this.ctx.storage.sql.exec(
-        "UPDATE failures SET replay_hash = ?, replay_explorer = ? WHERE seed = ?",
-        r.hash, name, r.seed,
-      );
+  async #step() {
+    const saved = this.#load();
+    if (!saved || saved.finishedAt !== null) return;
+    if (saved.scheduler.wave) {
+      // The last alarm died between sending this wave and saving its results.
+      // Settling it as lost uses up an attempt, so a wave that always kills the
+      // alarm still ends; a fresh alarm also gets a fresh set of alarm retries.
+      return this.#finishWave(saved, { kind: "lost", reason: "the alarm was interrupted before the wave was saved" });
     }
+    const planned: Saved = { ...saved, scheduler: plan(saved.scheduler) };
+    const { wave, config } = planned.scheduler;
+    if (!wave) return;
+    this.ctx.storage.kv.put("campaign", planned);
+    await this.#finishWave(planned, await this.#send(saved.id, wave, config));
+  }
+
+  async #send(id: string, wave: Wave, { maxTime, fixed }: CampaignConfig): Promise<WaveResults> {
+    const explorer = (name: string) => this.ctx.exports.Explorer.getByName(`${id}/${name}`);
+    if (wave.kind === "explore") {
+      const results = await Promise.allSettled(
+        wave.jobs.map(async (job): Promise<ChunkResult> =>
+          explorer(`${job.explorer}`).explore(job.start, job.count, maxTime, fixed)),
+      );
+      return { kind: "explore", results };
+    }
+    // Replays go to an Explorer that did not find the failure (fresh WASM
+    // instance, likely another machine), and to another one on each retry.
+    const results = await Promise.allSettled(
+      wave.jobs.map(async (job): Promise<ReplayResult> =>
+        explorer(`verify-${job.attempt}`).replay(job.seed, maxTime, fixed)),
+    );
+    return { kind: "replay", results };
+  }
+
+  // No awaits before setAlarm, so storage commits the results and the alarm together.
+  async #finishWave(saved: Saved, results: WaveResults) {
+    const scheduler = settle(saved.scheduler, results);
+    const finishedAt = isFinal(statusOf(scheduler)) ? Date.now() : null;
+    this.ctx.storage.kv.put<Saved>("campaign", { ...saved, scheduler, finishedAt });
+    if (finishedAt === null) await this.ctx.storage.setAlarm(Date.now());
   }
 
   async status() {
-    const s = await this.ctx.storage.get<State>("state");
-    if (!s) return null;
-    const failures = this.ctx.storage.sql
-      .exec("SELECT seed, hash, steps, explorer, replay_hash FROM failures ORDER BY seed LIMIT ?", MAX_LISTED)
-      .toArray();
-    const failureCount = this.ctx.storage.sql
-      .exec<{ n: number }>("SELECT count(*) AS n FROM failures")
-      .one().n;
-    const elapsed = ((s.finishedAt ?? Date.now()) - s.startedAt) / 1000;
-    const { retry: _retry, ...rest } = s;
+    const saved = this.#load();
+    if (!saved) return null;
+    const { id, startedAt, finishedAt, scheduler: s } = saved;
+    // Cloudflare drops an alarm after 6 failed retries (storage down or over
+    // quota, say). Asking for the status picks such a campaign up again.
+    if (finishedAt === null && !this.#alarmRunning && (await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(Date.now());
+    }
+    const replays = new Map(s.replays.map((r) => [r.seed, r.outcome]));
+    const failures = s.failures.map((f) => ({ ...f, replay: replays.get(f.seed) ?? null }));
+    const elapsedSec = ((finishedAt ?? Date.now()) - startedAt) / 1000;
     return {
-      ...rest,
-      done: s.finishedAt !== null,
-      failureCount,
+      id,
+      ...s.config,
+      status: statusOf(s),
+      seedsDone: s.seedsRun,
+      failureCount: s.failingSeeds,
       failures,
-      elapsedSec: elapsed,
-      seedsPerSec: elapsed > 0 ? Math.round(s.seedsDone / elapsed) : 0,
+      steps: s.steps,
+      waves: s.waves,
+      errors: s.failedCalls,
+      lastError: s.lastError,
+      perExplorer: s.perExplorer,
+      startedAt,
+      finishedAt,
+      elapsedSec,
+      seedsPerSec: elapsedSec > 0 ? Math.round(s.seedsRun / elapsedSec) : 0,
     };
   }
 }
 
 // ---------- HTTP front door ----------
-const int = (v: unknown, def: number, min: number, max: number) => {
-  const n = Number(v ?? def);
-  return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : def;
-};
+const badRequest = (error: string) => Response.json({ error }, { status: 400 });
 
 export default {
   async fetch(req, env, ctx): Promise<Response> {
@@ -232,18 +182,11 @@ export default {
     }
 
     if (path === "/api/campaigns" && req.method === "POST") {
-      const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-      const cfg: CampaignConfig = {
-        totalSeeds: int(body.totalSeeds, 100_000, 1, 10_000_000),
-        startSeed: int(body.startSeed, 0, 0, 2 ** 52),
-        chunk: int(body.chunk, 2_000, 1, 100_000),
-        parallelism: int(body.parallelism, 32, 1, MAX_PARALLELISM),
-        maxTime: int(body.maxTime, 10_000, 100, 1_000_000),
-        fixed: body.fixed === true,
-      };
+      const cfg = parseCampaign(await req.text());
+      if (!cfg.ok) return badRequest(cfg.error);
       const id = crypto.randomUUID().slice(0, 8);
-      await ctx.exports.Campaign.getByName(id).start(id, cfg);
-      return Response.json({ id, ...cfg });
+      await ctx.exports.Campaign.getByName(id).start(id, cfg.value);
+      return Response.json({ id, ...cfg.value });
     }
 
     const m = path.match(/^\/api\/campaigns\/([\w-]+)$/);
@@ -253,10 +196,9 @@ export default {
     }
 
     if (path === "/api/replay") {
-      const seed = int(url.searchParams.get("seed"), 0, 0, 2 ** 52);
-      const maxTime = int(url.searchParams.get("maxTime"), 10_000, 100, 1_000_000);
-      const fixed = url.searchParams.get("fixed") === "1";
-      const on = url.searchParams.get("on") ?? "replay";
+      const params = parseReplay(url.searchParams);
+      if (!params.ok) return badRequest(params.error);
+      const { seed, maxTime, fixed, on } = params.value;
       const r = await ctx.exports.Explorer.getByName(on).replay(seed, maxTime, fixed);
       return Response.json(r);
     }

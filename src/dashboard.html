@@ -7,12 +7,12 @@
 <style>
   :root {
     --bg: #fbfaf7; --panel: #ffffff; --ink: #1d1c1a; --muted: #6b6862; --line: #e6e3dc;
-    --accent: #e8590c; --ok: #2b8a3e; --bad: #c92a2a; --cell: #f1efe9;
+    --accent: #e8590c; --ok: #2b8a3e; --bad: #c92a2a; --warn: #a15c00; --cell: #f1efe9;
     color-scheme: light dark;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #151413; --panel: #1e1d1b; --ink: #ecebe7; --muted: #9b978f; --line: #2f2d2a;
-            --accent: #ff8a3d; --ok: #51cf66; --bad: #ff6b6b; --cell: #2a2826; }
+            --accent: #ff8a3d; --ok: #51cf66; --bad: #ff6b6b; --warn: #ffc14d; --cell: #2a2826; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink);
@@ -28,6 +28,8 @@
   .check { display: flex; gap: 6px; align-items: center; color: var(--ink); font-size: 14px; padding-bottom: 6px; }
   button { font: inherit; font-weight: 600; padding: 7px 14px; border-radius: 6px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
   button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); padding: 3px 10px; font-weight: 500; }
+  .banner { border: 1px solid; border-left-width: 6px; border-radius: 6px; padding: 10px 12px; margin: 0 0 14px; font-weight: 600; }
+  .banner.warn { border-style: dashed; border-left-style: solid; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; margin-bottom: 14px; }
   .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
   .stat span { color: var(--muted); font-size: 12px; }
@@ -43,7 +45,7 @@
   .scroll { max-height: 300px; overflow: auto; }
   code, pre { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
   pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 12px; overflow: auto; max-height: 520px; margin: 0; }
-  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .muted { color: var(--muted); }
   .hl { background: color-mix(in srgb, var(--bad) 18%, transparent); }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 </style>
@@ -58,17 +60,20 @@
   <section>
     <h2>New campaign</h2>
     <form id="f">
-      <label>Seeds <input type="number" name="totalSeeds" value="200000" min="1"></label>
-      <label>Durable Objects (≤40) <input type="number" name="parallelism" value="32" min="1" max="40"></label>
-      <label>Seeds per call <input type="number" name="chunk" value="2000" min="1"></label>
-      <label>Start seed <input type="number" name="startSeed" value="0" min="0"></label>
+      <label>Seeds <input type="number" name="totalSeeds" value="200000"></label>
+      <label>Durable Objects <input type="number" name="parallelism" value="32"></label>
+      <label>Seeds per call <input type="number" name="chunk" value="2000"></label>
+      <label>Start seed <input type="number" name="startSeed" value="0"></label>
       <label class="check"><input type="checkbox" name="fixed"> Apply the fix (fsync vote)</label>
       <button>Run</button>
     </form>
+    <p class="bad" id="error" role="alert" hidden></p>
+    <p class="warn" id="poll-error" role="alert" hidden></p>
   </section>
 
   <section id="run" hidden>
     <h2 id="title">Campaign</h2>
+    <p class="banner" id="status" role="status"></p>
     <div class="bar"><i id="bar"></i></div>
     <div class="stats" id="stats"></div>
     <h2>Explorers (seeds run · failures found)</h2>
@@ -96,8 +101,37 @@ $("f").onsubmit = async (e) => {
   const fd = new FormData(e.target);
   const body = Object.fromEntries([...fd].map(([k, v]) => [k, k === "fixed" ? true : Number(v)]));
   const res = await fetch("/api/campaigns", { method: "POST", body: JSON.stringify(body) });
-  const { id } = await res.json();
-  location.hash = id;
+  const reply = await readJson(res);
+  showError(reply.error);
+  if (res.ok) location.hash = reply.id;
+};
+
+const readJson = (res) => res.json().catch(() => ({ error: `request failed (${res.status})` }));
+
+// Polling has its own line, so that it never clears the error from a click.
+function showError(message, line = "error") {
+  $(line).hidden = !message;
+  $(line).textContent = message ?? "";
+}
+const showPollError = (message) => showError(message, "poll-error");
+
+const seeds = (n) => `${fmt(n)} seed${n === 1 ? "" : "s"}`;
+const neverRan = (st) => st.missingSeeds ? ` ${seeds(st.missingSeeds)} never ran.` : "";
+const found = (st) => st.failingSeeds ? ` ${seeds(st.failingSeeds)} failed.` : "";
+const STATUS = {
+  "running": () => ["muted", "Running"],
+  "verifying": () => ["muted", "Verifying: replaying failing seeds"],
+  "passed": (st, s) => ["ok", `Passed: all ${seeds(s.totalSeeds)} ran and none failed.`],
+  "bug-found": (st) => ["bad", `Bug found.${found(st)}${neverRan(st)}`],
+  "nondeterministic": (st) => ["bad", `Nondeterministic: replaying seed ${st.divergedSeeds.join(", ")} gave a different run.${found(st)}${neverRan(st)}`],
+  "incomplete": (st) => ["warn", `Incomplete.${neverRan(st)}${st.unverifiedSeeds.length
+    ? ` Seed ${st.unverifiedSeeds.join(", ")} could not be replayed.` : ""}${found(st)}`],
+};
+const REPLAY = {
+  pending: ["muted", "pending"],
+  identical: ["muted", "identical"],
+  diverged: ["bad", "DIVERGED ✗"],
+  unavailable: ["warn", "could not replay"],
 };
 
 window.onhashchange = () => watch(location.hash.slice(1));
@@ -106,36 +140,46 @@ if (location.hash) watch(location.hash.slice(1));
 function watch(id) {
   clearTimeout(timer);
   current = id;
+  showPollError();
   if (id) poll(id);
 }
 
 async function poll(id) {
-  const res = await fetch(`/api/campaigns/${id}`);
+  const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}`).catch(() => null);
   if (id !== current) return;
-  if (!res.ok) return;
+  if (res?.status === 404) return showPollError(`campaign ${id} not found`);
+  if (!res?.ok) {
+    showPollError("cannot reach the campaign; retrying");
+    timer = setTimeout(() => poll(id), 3000);
+    return;
+  }
   const s = await res.json();
+  showPollError();
   render(s);
-  if (!s.done) timer = setTimeout(() => poll(id), 700);
+  if (s.finishedAt === null) timer = setTimeout(() => poll(id), 700);
 }
 
 function render(s) {
   $("run").hidden = false;
-  $("title").textContent = `Campaign ${s.id}${s.fixed ? " (fixed)" : ""} · ${s.done ? "done" : "running"}`;
+  $("title").textContent = `Campaign ${s.id}${s.fixed ? " (fixed)" : ""}`;
+  const [cls, text] = STATUS[s.status.kind](s.status, s);
+  $("status").className = `banner ${cls}`;
+  $("status").textContent = text;
   $("bar").style.width = `${(100 * s.seedsDone / s.totalSeeds).toFixed(1)}%`;
   const stat = (v, l, cls = "") => `<div class="stat"><b class="${cls}">${v}</b><span>${l}</span></div>`;
   $("stats").innerHTML =
     stat(`${fmt(s.seedsDone)} / ${fmt(s.totalSeeds)}`, "seeds explored") +
-    stat(fmt(s.failureCount), "failing seeds", s.failureCount ? "bad" : "ok") +
+    stat(fmt(s.failureCount), "failing seeds", s.failureCount ? "bad" : "") +
     stat(fmt(s.seedsPerSec), "seeds / sec") +
     stat(`${(s.steps / 1e6).toFixed(1)}M`, "simulated events") +
     stat(`${s.elapsedSec.toFixed(1)}s`, `wall clock · ${s.waves} waves`) +
-    stat(fmt(s.errors), "DO errors (retried)", s.errors ? "bad" : "");
+    stat(fmt(s.errors), "failed calls", s.errors ? "warn" : "");
   $("grid").innerHTML = s.perExplorer.map((p, k) =>
     `<div class="cell ${p.fails ? "bad" : ""}" title="Explorer ${s.id}/${k}: ${fmt(p.seeds)} seeds, ${p.fails} failures">${p.fails || (p.seeds ? fmt(Math.round(p.seeds / 1000)) + "k" : "")}</div>`).join("");
   $("fails").hidden = s.failures.length === 0;
   $("ft").innerHTML = s.failures.map((f) => {
-    const rep = f.replay_hash == null ? '<span class="muted">-</span>'
-      : f.replay_hash === f.hash ? '<span class="ok">identical ✓</span>' : '<span class="bad">DIVERGED ✗</span>';
+    const [cls, text] = REPLAY[f.replay] ?? ["muted", "-"];
+    const rep = `<span class="${cls}">${text}</span>`;
     return `<tr><td>${f.seed}</td><td>#${f.explorer}</td><td>${fmt(f.steps)}</td><td><code>${f.hash}</code></td><td>${rep}</td>
       <td><button class="ghost" onclick="replay(${f.seed}, ${s.maxTime}, ${s.fixed})">Replay</button></td></tr>`;
   }).join("");
@@ -143,11 +187,14 @@ function render(s) {
 
 async function replay(seed, maxTime, fixed) {
   const qs = (on) => `/api/replay?seed=${seed}&maxTime=${maxTime}&fixed=${fixed ? 1 : 0}&on=${on}`;
-  const [a, b] = await Promise.all([fetch(qs("replay-a")).then((r) => r.json()), fetch(qs("replay-b")).then((r) => r.json())]);
+  const [a, b] = await Promise.all([fetch(qs("replay-a")).then(readJson), fetch(qs("replay-b")).then(readJson)]);
+  showError(a.error ?? b.error);
+  if (a.error || b.error) return;
+  const same = a.hash === b.hash && a.failed === b.failed && a.steps === b.steps;
   $("replay").hidden = false;
-  $("rmeta").innerHTML = `seed <b>${seed}</b> · ${a.failed ? '<span class="bad">violation</span>' : '<span class="ok">passes</span>'}
+  $("rmeta").innerHTML = `seed <b>${seed}</b> · ${a.failed ? '<span class="bad">violation</span>' : "no violation"}
     · ${fmt(a.steps)} events · two separate Durable Objects: <code>${a.hash}</code> vs <code>${b.hash}</code>
-    ${a.hash === b.hash ? '<span class="ok">identical ✓</span>' : '<span class="bad">diverged ✗</span>'}
+    ${same ? "identical" : '<span class="bad">diverged ✗</span>'}
     <button class="ghost" onclick="replay(${seed}, ${maxTime}, ${!fixed})">Replay ${fixed ? "without" : "with"} fix</button>`;
   const esc = (t) => t.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   $("trace").innerHTML = a.trace.split("\n").map((l) => {
