@@ -26,12 +26,15 @@ Deterministic simulation testing (DST) on Cloudflare Durable Objects: a determin
 ## Run
 
 ```sh
-rustup target add wasm32-unknown-unknown
-npm install
-npm run test:sim   # native: determinism + bug found + fix holds
-npm run dev        # builds the wasm, then `cf dev` on http://localhost:8787
-npm run deploy     # builds the wasm, then `cf deploy`
+rustup toolchain install   # the version pinned in rust-toolchain.toml
+npm ci
+npm run check      # typecheck, clippy, sim tests, wasm build; stops at the first failure
+npm run dev        # builds the wasm, then `cf dev` on http://localhost:5173
+npm run deploy     # runs check, then `cf deploy`
 ```
+
+Needs the Node version in `.nvmrc` and [rustup](https://rustup.rs). CI runs the first three commands on pull requests
+and pushes to `main`.
 
 API: `POST /api/campaigns {totalSeeds, parallelism, chunk, startSeed, maxTime, fixed}`,
 `GET /api/campaigns/:id`, `GET /api/replay?seed=N&fixed=0|1`.

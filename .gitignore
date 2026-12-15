@@ -2,3 +2,4 @@ node_modules/
 .cloudflare/
 dist/
 sim/target/
+src/unkernel.wasm

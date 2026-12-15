@@ -5,9 +5,11 @@
   "scripts": {
     "build:wasm": "cargo build --manifest-path sim/Cargo.toml --release --target wasm32-unknown-unknown && cp sim/target/wasm32-unknown-unknown/release/unkernel.wasm src/unkernel.wasm",
     "test:sim": "cargo test --manifest-path sim/Cargo.toml --release -- --nocapture",
+    "lint:sim": "cargo clippy --manifest-path sim/Cargo.toml --all-targets -- -D warnings",
+    "typecheck": "cf workers types && tsc -p .",
+    "check": "npm run typecheck && npm run lint:sim && npm run test:sim && npm run build:wasm",
     "dev": "npm run build:wasm && cf dev",
-    "deploy": "npm run build:wasm && cf deploy",
-    "typecheck": "tsc -p ."
+    "deploy": "npm run check && cf deploy"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "^2.0.0",
