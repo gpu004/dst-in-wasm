@@ -37,6 +37,14 @@ impl Rng {
     }
 }
 
+// ---------- trace hash ----------
+// A bijection of `hash` for a given `x` and of `x` for a given `hash`, so a
+// difference in one word can never cancel out.
+fn mix(hash: &mut u64, x: u64) {
+    *hash = (*hash ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    *hash ^= *hash >> 32;
+}
+
 // ---------- the world ----------
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Msg {
@@ -54,7 +62,37 @@ enum Ev {
     Restart { node: u8 },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Ev {
+    /// The node whose state this event can change; None means any of them.
+    fn node(self) -> Option<u8> {
+        match self {
+            Ev::Deliver { to: n, .. }
+            | Ev::ElectionTimeout { node: n, .. }
+            | Ev::HeartbeatTick { node: n, .. }
+            | Ev::Restart { node: n } => Some(n),
+            Ev::Chaos => None,
+        }
+    }
+
+    // Spelled out, because a derived `Hash` feeds the hasher a pointer-sized
+    // discriminant: native and WASM would disagree.
+    fn words(self) -> [u64; 2] {
+        let (tags, x) = match self {
+            Ev::Deliver { to, from, msg } => match msg {
+                Msg::RequestVote { term } => ([0, to, from, 0], term),
+                Msg::Vote { term, granted } => ([1, to, from, granted as u8], term),
+                Msg::Heartbeat { term } => ([2, to, from, 0], term),
+            },
+            Ev::ElectionTimeout { node, gen } => ([3, node, 0, 0], gen as u64),
+            Ev::HeartbeatTick { node, gen } => ([4, node, 0, 0], gen as u64),
+            Ev::Chaos => ([5, 0, 0, 0], 0),
+            Ev::Restart { node } => ([6, node, 0, 0], 0),
+        };
+        [u32::from_le_bytes(tags) as u64, x]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
     Follower,
     Candidate,
@@ -67,6 +105,7 @@ struct Disk {
     voted_for: Option<u8>,
 }
 
+#[derive(Clone, Copy)]
 struct Node {
     alive: bool,
     role: Role,
@@ -76,6 +115,22 @@ struct Node {
     timer_gen: u32, // invalidates stale timers
     durable: Disk,  // survives crashes
     cache: Disk,    // lost on crash unless fsynced
+}
+
+impl Node {
+    fn words(&self) -> [u64; 5] {
+        // Destructured so that a new field cannot be left out by accident.
+        let Node { alive, role, term, voted_for, votes, timer_gen, durable, cache } = *self;
+        let vote = |v: Option<u8>| v.unwrap_or(u8::MAX);
+        let small = [alive as u8, role as u8, vote(voted_for), vote(durable.voted_for), vote(cache.voted_for), 0, 0, 0];
+        [
+            u64::from_le_bytes(small),
+            ((votes as u64) << 32) | timer_gen as u64,
+            term,
+            durable.term,
+            cache.term,
+        ]
+    }
 }
 
 /// Per-seed fault profile ("swarm testing"): every seed also picks its own
@@ -98,7 +153,7 @@ struct Sim {
     fixed: bool,
     leaders: Vec<(u64, u8)>, // (term, leader) - the invariant oracle
     violation: Option<String>,
-    hash: u64,
+    hash: u64, // of the config, every event and the state it led to
     steps: u32,
     verbose: bool,
     trace: String,
@@ -148,6 +203,10 @@ impl Sim {
                 p.drop_permille, p.dup_permille, p.max_latency, p.crash_permille
             );
         }
+        let p = sim.profile;
+        for x in [seed, p.drop_permille, p.dup_permille, p.max_latency, p.crash_permille, fixed as u64] {
+            mix(&mut sim.hash, x);
+        }
         for n in 0..N as u8 {
             sim.reset_election_timer(n);
         }
@@ -162,10 +221,22 @@ impl Sim {
         }
     }
 
-    fn mix(&mut self, x: u64) {
-        for b in x.to_le_bytes() {
-            self.hash ^= b as u64;
-            self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+    fn mix_node(&mut self, n: usize) {
+        for x in self.nodes[n].words() {
+            mix(&mut self.hash, x);
+        }
+    }
+
+    fn mix_outcome(&mut self) {
+        for n in 0..N {
+            self.mix_node(n);
+        }
+        for &(term, leader) in &self.leaders {
+            mix(&mut self.hash, term);
+            mix(&mut self.hash, leader as u64);
+        }
+        for b in self.violation.iter().flat_map(|v| v.bytes()) {
+            mix(&mut self.hash, b as u64);
         }
     }
 
@@ -347,18 +418,31 @@ impl Sim {
         }
     }
 
-    fn run(&mut self, max_time: u64) {
-        while let Some(Reverse((t, seq, ev))) = self.queue.pop() {
-            if t > max_time || self.violation.is_some() {
-                break;
-            }
-            self.now = t;
-            self.steps += 1;
-            self.mix(t);
-            self.mix(seq);
-            self.mix(self.rng.0);
-            self.handle(ev);
+    /// Handles the next event, or returns None when the run is over.
+    fn step(&mut self, max_time: u64) -> Option<Ev> {
+        let &Reverse((t, seq, ev)) = self.queue.peek()?;
+        if t > max_time || self.violation.is_some() {
+            return None;
         }
+        self.queue.pop();
+        self.now = t;
+        self.steps += 1;
+        self.handle(ev);
+
+        let [tags, x] = ev.words();
+        for x in [t, seq, tags, x, self.rng.0] {
+            mix(&mut self.hash, x);
+        }
+        match ev.node() {
+            Some(n) => self.mix_node(n as usize),
+            None => (0..N).for_each(|n| self.mix_node(n)),
+        }
+        Some(ev)
+    }
+
+    fn run(&mut self, max_time: u64) {
+        while self.step(max_time).is_some() {}
+        self.mix_outcome();
     }
 }
 
@@ -410,36 +494,486 @@ pub extern "C" fn trace_len() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    const MAX_TIME: u64 = 10_000;
+
+    fn run_sim(seed: u64, fixed: bool, verbose: bool, max_time: u64) -> Sim {
+        let mut sim = Sim::new(seed, fixed, verbose);
+        sim.run(max_time);
+        sim
+    }
+
+    /// Everything the host can learn about a run, except the trace text.
+    fn outcome(sim: &Sim) -> (u64, u32, &[(u64, u8)], &Option<String>) {
+        (sim.hash, sim.steps, &sim.leaders, &sim.violation)
+    }
+
+    fn disks(sim: &Sim) -> [(u64, Option<u8>); N] {
+        std::array::from_fn(|n| (sim.nodes[n].durable.term, sim.nodes[n].durable.voted_for))
+    }
+
+    // ---------- golden vectors, shared with test/wasm.test.ts ----------
+
+    const GOLDEN: &str = include_str!("../../test/golden.json");
+
+    fn golden_field<'a>(entry: &'a str, name: &str) -> &'a str {
+        let (_, rest) = entry.split_once(&format!("\"{name}\": ")).unwrap_or_else(|| panic!("no {name} in {entry}"));
+        rest.split([',', ' ']).next().unwrap()
+    }
+
+    /// Reads only the inputs of each entry and writes the whole file again, so
+    /// an entry that is stale, misspelled or skipped shows up as a difference.
+    fn golden_as_run(verbose: bool) -> String {
+        let entries: Vec<String> = GOLDEN
+            .lines()
+            .filter(|line| line.contains('{'))
+            .map(|line| {
+                let seed: u64 = golden_field(line, "seed").parse().unwrap();
+                let max_time: u64 = golden_field(line, "maxTime").parse().unwrap();
+                let fixed: bool = golden_field(line, "fixed").parse().unwrap();
+                let sim = run_sim(seed, fixed, verbose, max_time);
+                format!(
+                    r#"  {{ "seed": {seed}, "maxTime": {max_time}, "fixed": {fixed}, "failed": {}, "steps": {}, "leaders_elected": {}, "hash": "{:016x}" }}"#,
+                    sim.violation.is_some(),
+                    sim.steps,
+                    sim.leaders.len(),
+                    sim.hash
+                )
+            })
+            .collect();
+        format!("[\n{}\n]\n", entries.join(",\n"))
+    }
 
     #[test]
-    fn deterministic() {
-        for seed in 0..200 {
-            let mut a = Sim::new(seed, false, false);
-            a.run(10_000);
-            let mut b = Sim::new(seed, false, false);
-            b.run(10_000);
-            assert_eq!(a.hash, b.hash);
+    fn golden_vectors() {
+        for verbose in [false, true] {
+            let now = golden_as_run(verbose);
+            assert!(
+                now == GOLDEN,
+                "runs changed (verbose={verbose}). If that is intended, test/golden.json becomes:\n{now}"
+            );
+        }
+    }
+
+    // ---------- determinism and the trace hash ----------
+
+    #[test]
+    fn same_seed_same_run_quiet_or_verbose() {
+        for seed in 0..500 {
+            for fixed in [false, true] {
+                let quiet = run_sim(seed, fixed, false, MAX_TIME);
+                let verbose = run_sim(seed, fixed, true, MAX_TIME);
+                assert_eq!(outcome(&quiet), outcome(&run_sim(seed, fixed, false, MAX_TIME)), "seed {seed} run twice");
+                assert_eq!(outcome(&quiet), outcome(&verbose), "seed {seed} quiet and verbose");
+                assert!(quiet.trace.is_empty() && !verbose.trace.is_empty());
+            }
         }
     }
 
     #[test]
+    fn hash_tells_runs_apart() {
+        let mut hashes = HashSet::new();
+        let mut different_disks = 0;
+        for seed in 0..20_000 {
+            let buggy = run_sim(seed, false, false, MAX_TIME);
+            // Fixed only after the config was hashed: any difference between the
+            // hashes comes from what happened, not from the flag.
+            let mut fixed = Sim::new(seed, false, false);
+            fixed.fixed = true;
+            fixed.run(MAX_TIME);
+            if disks(&buggy) != disks(&fixed) {
+                different_disks += 1;
+                assert_ne!(buggy.hash, fixed.hash, "seed {seed} ends with different disks");
+            }
+            assert!(hashes.insert(buggy.hash), "seed {seed} has the hash of another seed");
+        }
+        println!("{different_disks}/20000 seeds end with different disks, none with the same hash");
+        assert!(different_disks > 0);
+    }
+
+    #[test]
+    fn hash_covers_the_config() {
+        let hash = |seed, fixed, verbose| Sim::new(seed, fixed, verbose).hash;
+        assert_ne!(hash(1, false, false), hash(2, false, false));
+        assert_ne!(hash(1, false, false), hash(1, true, false));
+        assert_eq!(hash(1, false, false), hash(1, false, true));
+    }
+
+    #[test]
+    fn hash_covers_every_part_of_the_state() {
+        type Change = fn(&mut Sim);
+        let changes: [(&str, Change); 14] = [
+            ("nothing", |_| {}),
+            ("alive", |s| s.nodes[3].alive ^= true),
+            ("role follower", |s| s.nodes[3].role = Role::Follower),
+            ("role leader", |s| s.nodes[3].role = Role::Leader),
+            ("term", |s| s.nodes[3].term += 1),
+            ("voted_for", |s| s.nodes[3].voted_for = Some(4)),
+            ("votes", |s| s.nodes[3].votes ^= 1),
+            ("timer_gen", |s| s.nodes[3].timer_gen += 1),
+            ("durable.term", |s| s.nodes[3].durable.term += 1),
+            ("durable.voted_for", |s| s.nodes[3].durable.voted_for = Some(4)),
+            ("cache.term", |s| s.nodes[3].cache.term += 1),
+            ("cache.voted_for", |s| s.nodes[3].cache.voted_for = Some(4)),
+            ("leaders", |s| s.leaders.push((1, 3))),
+            ("violation", |s| s.violation = Some("two leaders".into())),
+        ];
+        let outcome_hash = |change: Change| {
+            let mut sim = candidate(3);
+            change(&mut sim);
+            sim.mix_outcome();
+            sim.hash
+        };
+        // The same changes to the node an event goes to must also show in that step.
+        let step_hash = |change: Change| {
+            let mut sim = candidate(3);
+            change(&mut sim);
+            sim.queue.clear();
+            sim.schedule(1, Ev::ElectionTimeout { node: 3, gen: 0 }); // stale, so it does nothing
+            sim.step(MAX_TIME);
+            sim.hash
+        };
+        let mut outcomes = BTreeMap::new();
+        let mut steps = BTreeMap::new();
+        for (name, change) in changes {
+            if let Some(other) = outcomes.insert(outcome_hash(change), name) {
+                panic!("changing {name} hashes like changing {other}");
+            }
+            if !["leaders", "violation"].contains(&name) {
+                if let Some(other) = steps.insert(step_hash(change), name) {
+                    panic!("changing {name} before a step hashes like changing {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hash_covers_every_part_of_an_event() {
+        let deliver = |to, from, msg| Ev::Deliver { to, from, msg };
+        let events = [
+            deliver(0, 1, Msg::RequestVote { term: 1 }),
+            deliver(2, 1, Msg::RequestVote { term: 1 }),
+            deliver(0, 2, Msg::RequestVote { term: 1 }),
+            deliver(0, 1, Msg::RequestVote { term: 2 }),
+            deliver(0, 1, Msg::Vote { term: 1, granted: false }),
+            deliver(0, 1, Msg::Vote { term: 1, granted: true }),
+            deliver(0, 1, Msg::Vote { term: 2, granted: true }),
+            deliver(0, 1, Msg::Heartbeat { term: 1 }),
+            deliver(0, 1, Msg::Heartbeat { term: 2 }),
+            Ev::ElectionTimeout { node: 0, gen: 1 },
+            Ev::ElectionTimeout { node: 1, gen: 1 },
+            Ev::ElectionTimeout { node: 0, gen: 2 },
+            Ev::HeartbeatTick { node: 0, gen: 1 },
+            Ev::HeartbeatTick { node: 1, gen: 1 },
+            Ev::HeartbeatTick { node: 0, gen: 2 },
+            Ev::Chaos,
+            Ev::Restart { node: 0 },
+            Ev::Restart { node: 1 },
+        ];
+        let mut seen = BTreeMap::new();
+        for ev in events {
+            // Dead nodes ignore messages and timers, so only the event differs.
+            let mut sim = calm(0);
+            sim.nodes.iter_mut().for_each(|node| node.alive = false);
+            sim.queue.clear();
+            sim.schedule(1, ev);
+            assert_eq!(sim.step(MAX_TIME), Some(ev));
+            if let Some(other) = seen.insert(sim.hash, ev) {
+                panic!("{ev:?} hashes like {other:?}");
+            }
+        }
+    }
+
+    /// The only test that may use the ABI: its results live in statics.
+    #[test]
+    fn abi_reports_the_run() {
+        let mut hashes = HashSet::new();
+        for seed in 0..100 {
+            for flags in 0..4 {
+                let sim = run_sim(seed, flags & 2 != 0, flags & 1 != 0, MAX_TIME);
+                assert_eq!(run(seed, MAX_TIME as u32, flags), sim.violation.is_some() as u32);
+                assert_eq!(trace_hash(), sim.hash);
+                assert_eq!(steps(), sim.steps);
+                assert_eq!(leaders_elected(), sim.leaders.len() as u64);
+                assert_eq!(trace_len() as usize, sim.trace.len());
+                hashes.insert(trace_hash());
+            }
+        }
+        assert_eq!(hashes.len(), 200, "one hash per seed and mode");
+    }
+
+    // ---------- whole runs, checked after every step ----------
+
+    #[test]
     fn finds_bug_and_fix_holds() {
-        let found = (0..20_000u64)
-            .filter(|&s| {
-                let mut sim = Sim::new(s, false, false);
-                sim.run(10_000);
-                sim.violation.is_some()
-            })
-            .count();
-        let fixed = (0..20_000u64)
-            .filter(|&s| {
-                let mut sim = Sim::new(s, true, false);
-                sim.run(10_000);
-                sim.violation.is_some()
-            })
-            .count();
+        let failing = |fixed| (0..20_000).filter(|&s| run_sim(s, fixed, false, MAX_TIME).violation.is_some()).count();
+        let (found, fixed) = (failing(false), failing(true));
         println!("buggy: {found}/20000 seeds fail, fixed: {fixed}/20000");
-        assert!(found > 0);
+        assert_eq!(found, 40);
         assert_eq!(fixed, 0);
+    }
+
+    /// Watches runs from outside, so it does not trust the simulator's own
+    /// `votes`, `leaders` and `violation`.
+    #[derive(Default, Debug)]
+    struct Audit {
+        double_votes: u32,
+        rival_leaders: u32,
+        elections: u32,
+        heartbeats_sent: u32,
+        dropped: u32,
+        duplicated: u32,
+        crashes: u32,
+        restarts: u32,
+        timers_reset_by_heartbeat: u32,
+        step_downs_same_term: u32,
+        step_downs_higher_term: u32,
+    }
+
+    impl Audit {
+        fn run(&mut self, seed: u64, fixed: bool) -> Sim {
+            let mut sim = Sim::new(seed, fixed, false);
+            let mut voted: BTreeMap<(u8, u64), u8> = BTreeMap::new(); // (voter, term) -> candidate
+            let mut received: BTreeMap<(u8, u64), BTreeSet<u8>> = BTreeMap::new(); // (candidate, term) -> voters
+            let mut leader_of: BTreeMap<u64, u8> = BTreeMap::new();
+            loop {
+                let before = sim.nodes.clone();
+                let seq = sim.seq;
+                let Some(ev) = sim.step(MAX_TIME) else { break };
+                let at = || format!("seed {seed} fixed={fixed} t={} {ev:?}", sim.now);
+
+                if let Ev::Deliver { to, from, msg: Msg::Vote { term, granted: true } } = ev {
+                    received.entry((to, term)).or_default().insert(from);
+                    self.double_votes += voted.insert((from, term), to).is_some_and(|c| c != to) as u32;
+                }
+                for (n, (old, new)) in before.iter().zip(&sim.nodes).enumerate() {
+                    let id = n as u8;
+                    assert!(new.term >= old.term, "n{n} went back to term {}: {}", new.term, at());
+                    assert!(new.durable.term >= old.durable.term, "n{n}'s disk went back a term: {}", at());
+
+                    let votes_anew = (new.term, new.voted_for) != (old.term, old.voted_for);
+                    if let (true, Some(candidate)) = (votes_anew, new.voted_for) {
+                        let earlier = voted.insert((id, new.term), candidate);
+                        self.double_votes += earlier.is_some_and(|c| c != candidate) as u32;
+                    }
+                    if new.role == Role::Leader && old.role != Role::Leader {
+                        let mut voters = received.remove(&(id, new.term)).unwrap_or_default();
+                        voters.insert(id);
+                        assert_eq!(old.role, Role::Candidate, "{}", at());
+                        assert!(voters.len() >= MAJORITY as usize, "n{n} leads with votes from {voters:?}: {}", at());
+                        self.elections += 1;
+                        self.rival_leaders += leader_of.insert(new.term, id).is_some() as u32;
+                    }
+                    self.crashes += (old.alive && !new.alive) as u32;
+                    self.restarts += (!old.alive && new.alive) as u32;
+                }
+                match ev {
+                    Ev::Deliver { to, msg, .. } => {
+                        let (old, new) = (&before[to as usize], &sim.nodes[to as usize]);
+                        if old.role == Role::Candidate && new.role == Role::Follower {
+                            if new.term > old.term {
+                                self.step_downs_higher_term += 1;
+                            } else {
+                                self.step_downs_same_term += 1;
+                            }
+                        }
+                        let heartbeat = matches!(msg, Msg::Heartbeat { .. });
+                        self.timers_reset_by_heartbeat += (heartbeat && new.timer_gen > old.timer_gen) as u32;
+                    }
+                    Ev::HeartbeatTick { node, .. } if sim.seq > seq => {
+                        for to in (0..N as u8).filter(|&to| to != node) {
+                            self.heartbeats_sent += 1;
+                            match copies_sent(&sim, seq, to) {
+                                0 => self.dropped += 1,
+                                1 => {}
+                                _ => self.duplicated += 1,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sim
+        }
+    }
+
+    /// Messages to `to` that were put in the queue after `seq`.
+    fn copies_sent(sim: &Sim, seq: u64, to: u8) -> usize {
+        let sent = |&&Reverse((_, s, ev)): &&Reverse<(u64, u64, Ev)>| {
+            s > seq && matches!(ev, Ev::Deliver { to: t, .. } if t == to)
+        };
+        sim.queue.iter().filter(sent).count()
+    }
+
+    #[test]
+    fn with_the_fix_every_node_votes_once_per_term() {
+        let mut audit = Audit::default();
+        for seed in 0..2_000 {
+            audit.run(seed, true);
+        }
+        assert_eq!((audit.double_votes, audit.rival_leaders), (0, 0));
+    }
+
+    #[test]
+    fn the_planted_bug_is_a_double_vote() {
+        let mut failing = 0;
+        for seed in 0..2_000 {
+            let mut audit = Audit::default();
+            let sim = audit.run(seed, false);
+            assert_eq!(sim.violation.is_some(), audit.rival_leaders > 0, "seed {seed}");
+            if sim.violation.is_some() {
+                failing += 1;
+                assert!(audit.double_votes > 0, "seed {seed} has rival leaders, but nobody voted twice");
+            }
+        }
+        assert!(failing > 0);
+    }
+
+    #[test]
+    fn leaders_are_elected_in_both_modes() {
+        for fixed in [false, true] {
+            let led = (0..1_000).filter(|&s| !run_sim(s, fixed, false, MAX_TIME).leaders.is_empty()).count();
+            assert!(led >= 990, "fixed={fixed}: only {led}/1000 seeds elect a leader");
+        }
+    }
+
+    #[test]
+    fn every_fault_happens() {
+        for fixed in [false, true] {
+            let mut a = Audit::default();
+            for seed in 0..200 {
+                a.run(seed, fixed);
+            }
+            println!("fixed={fixed}: {a:?}");
+            // Profiles drop 0-20% and duplicate 0-5% of messages, evenly spread.
+            let permille = |n: u32| n * 1000 / a.heartbeats_sent;
+            assert!((70..130).contains(&permille(a.dropped)), "{a:?}");
+            assert!((15..35).contains(&permille(a.duplicated)), "{a:?}");
+            for (name, count) in [
+                ("election", a.elections),
+                ("crash", a.crashes),
+                ("restart", a.restarts),
+                ("timer reset by a heartbeat", a.timers_reset_by_heartbeat),
+                ("same-term step-down", a.step_downs_same_term),
+                ("higher-term step-down", a.step_downs_higher_term),
+            ] {
+                assert!(count > 0, "fixed={fixed}: no {name} in 200 seeds");
+            }
+        }
+    }
+
+    // ---------- one behavior at a time ----------
+
+    /// No drops, duplicates or crashes, and little latency.
+    fn calm(seed: u64) -> Sim {
+        let mut sim = Sim::new(seed, true, false);
+        sim.profile = Profile { drop_permille: 0, dup_permille: 0, max_latency: 5, crash_permille: 0 };
+        sim
+    }
+
+    /// Node `n` campaigns for term 1 in an otherwise untouched calm world.
+    fn candidate(n: u8) -> Sim {
+        let mut sim = calm(0);
+        sim.handle(Ev::ElectionTimeout { node: n, gen: 1 });
+        let node = &sim.nodes[n as usize];
+        assert_eq!((node.role, node.term, node.votes), (Role::Candidate, 1, 1 << n));
+        sim
+    }
+
+    #[test]
+    fn messages_are_dropped_and_duplicated_as_the_profile_says() {
+        let copies = |drop_permille, dup_permille| {
+            let mut sim = calm(0);
+            sim.profile = Profile { drop_permille, dup_permille, ..sim.profile };
+            let mut counts = [0; 3];
+            for _ in 0..10_000 {
+                sim.queue.clear();
+                sim.send(0, 1, Msg::Heartbeat { term: 1 });
+                counts[copies_sent(&sim, 0, 1)] += 1;
+            }
+            counts
+        };
+        assert_eq!(copies(0, 0), [0, 10_000, 0]);
+        assert_eq!(copies(1000, 0), [10_000, 0, 0]);
+        assert_eq!(copies(0, 1000), [0, 0, 10_000]);
+        let [dropped, _, _] = copies(200, 0);
+        assert!((1_800..2_200).contains(&dropped), "{dropped} of 10000 dropped at 200‰");
+        let [_, _, duplicated] = copies(0, 50);
+        assert!((400..600).contains(&duplicated), "{duplicated} of 10000 duplicated at 50‰");
+    }
+
+    #[test]
+    fn a_heartbeat_postpones_the_election_timeout() {
+        let mut sim = calm(0);
+        sim.step_down(1, 1);
+        let old_timer = Ev::ElectionTimeout { node: 1, gen: sim.nodes[1].timer_gen };
+        sim.now = 100;
+        sim.queue.clear();
+        sim.handle(Ev::Deliver { to: 1, from: 0, msg: Msg::Heartbeat { term: 1 } });
+
+        sim.handle(old_timer);
+        assert!(sim.nodes[1].role == Role::Follower && sim.nodes[1].term == 1, "campaigned despite the heartbeat");
+
+        let Some(Reverse((t, _, new_timer))) = sim.queue.pop() else { panic!("no new timer") };
+        assert!((250..=400).contains(&t), "new timer at {t}");
+        sim.handle(new_timer);
+        assert!(sim.nodes[1].role == Role::Candidate && sim.nodes[1].term == 2, "{new_timer:?} did not fire");
+    }
+
+    #[test]
+    fn heartbeats_keep_a_healthy_leader_in_office() {
+        for seed in 0..200 {
+            let mut sim = calm(seed);
+            sim.run(2_000);
+            let leaders = sim.leaders.clone();
+            assert!(!leaders.is_empty(), "seed {seed} has no leader");
+            sim.run(60_000);
+            assert_eq!(sim.leaders, leaders, "seed {seed} replaced a healthy leader");
+        }
+    }
+
+    #[test]
+    fn a_candidate_steps_down_on_a_heartbeat_of_its_term() {
+        let mut sim = candidate(0);
+        sim.handle(Ev::Deliver { to: 0, from: 1, msg: Msg::Heartbeat { term: 1 } });
+        assert_eq!((sim.nodes[0].role, sim.nodes[0].term), (Role::Follower, 1));
+        assert_eq!(sim.nodes[0].voted_for, Some(0), "the vote still counts in this term");
+
+        for from in 1..N as u8 {
+            sim.handle(Ev::Deliver { to: 0, from, msg: Msg::Vote { term: 1, granted: true } });
+        }
+        assert_eq!(sim.nodes[0].role, Role::Follower, "late votes must not make it leader");
+    }
+
+    #[test]
+    fn candidates_and_leaders_step_down_on_a_higher_term() {
+        let in_role = |role| {
+            let mut sim = candidate(0);
+            if role == Role::Leader {
+                for from in [1, 2] {
+                    sim.handle(Ev::Deliver { to: 0, from, msg: Msg::Vote { term: 1, granted: true } });
+                }
+            }
+            assert_eq!(sim.nodes[0].role, role);
+            sim
+        };
+        for role in [Role::Candidate, Role::Leader] {
+            for (msg, vote) in [
+                (Msg::Heartbeat { term: 5 }, None),
+                (Msg::Vote { term: 5, granted: false }, None),
+                (Msg::Vote { term: 5, granted: true }, None),
+                (Msg::RequestVote { term: 5 }, Some(1)),
+            ] {
+                let mut sim = in_role(role);
+                sim.handle(Ev::Deliver { to: 0, from: 1, msg });
+                let node = &sim.nodes[0];
+                assert_eq!(
+                    (node.role, node.term, node.votes, node.voted_for, node.durable.term, node.durable.voted_for),
+                    (Role::Follower, 5, 0, vote, 5, vote),
+                    "{role:?} got {msg:?}"
+                );
+            }
+        }
     }
 }

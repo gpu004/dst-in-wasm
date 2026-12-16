@@ -7,7 +7,7 @@ Deterministic simulation testing (DST) on Cloudflare Durable Objects: a determin
 
 ## How it works
 
-- **`sim/`** is a Rust crate compiled to a 31 KB `wasm32-unknown-unknown` module with **zero imports**.
+- **`sim/`** is a Rust crate compiled to a `wasm32-unknown-unknown` module with **zero imports**.
   It simulates 5 Raft-style nodes doing leader election over a lossy network (drops, duplicates, reordering,
   latency), with crash/restart and a disk that has page-cache vs fsync semantics. Time and randomness come
   from one seed, so a run is a pure function `run(seed) -> (failed, trace_hash, trace)`.
@@ -31,7 +31,7 @@ Deterministic simulation testing (DST) on Cloudflare Durable Objects: a determin
 ```sh
 rustup toolchain install   # the version pinned in rust-toolchain.toml
 npm ci
-npm run check      # typecheck, scheduler tests, clippy, sim tests, wasm build; stops at the first failure
+npm run check      # typecheck, clippy, sim tests, wasm build, then the Node tests; stops at the first failure
 npm run dev        # builds the wasm, then `cf dev` on http://localhost:5173
 npm run deploy     # runs check, then `cf deploy`
 ```

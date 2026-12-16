@@ -1,0 +1,17 @@
+[
+  { "seed": 0, "maxTime": 10000, "fixed": false, "failed": false, "steps": 1858, "leaders_elected": 2, "hash": "d2b1e01348c6c228" },
+  { "seed": 0, "maxTime": 10000, "fixed": true, "failed": false, "steps": 1858, "leaders_elected": 2, "hash": "7833c8b53a1fddc2" },
+  { "seed": 1, "maxTime": 10000, "fixed": false, "failed": false, "steps": 1685, "leaders_elected": 9, "hash": "1b6ddeea9665906d" },
+  { "seed": 1, "maxTime": 10000, "fixed": true, "failed": false, "steps": 1685, "leaders_elected": 9, "hash": "adf8f38806d715e9" },
+  { "seed": 29, "maxTime": 10000, "fixed": false, "failed": true, "steps": 1107, "leaders_elected": 4, "hash": "cc5254ad692b8f05" },
+  { "seed": 29, "maxTime": 10000, "fixed": true, "failed": false, "steps": 1729, "leaders_elected": 8, "hash": "16dde49e869b87db" },
+  { "seed": 29, "maxTime": 1000, "fixed": false, "failed": false, "steps": 151, "leaders_elected": 1, "hash": "7af02b55a92508f8" },
+  { "seed": 29, "maxTime": 100, "fixed": false, "failed": false, "steps": 2, "leaders_elected": 0, "hash": "fa391f58a63cc4eb" },
+  { "seed": 29, "maxTime": 1000000, "fixed": true, "failed": false, "steps": 176926, "leaders_elected": 920, "hash": "1a066289e8b34fec" },
+  { "seed": 42, "maxTime": 1000, "fixed": false, "failed": false, "steps": 133, "leaders_elected": 2, "hash": "8d856a385ae306cd" },
+  { "seed": 42, "maxTime": 60000, "fixed": true, "failed": false, "steps": 10880, "leaders_elected": 21, "hash": "7fcdafc14433611a" },
+  { "seed": 7, "maxTime": 100, "fixed": false, "failed": false, "steps": 2, "leaders_elected": 0, "hash": "69836056b23cc7f8" },
+  { "seed": 7, "maxTime": 1000000, "fixed": false, "failed": false, "steps": 183159, "leaders_elected": 502, "hash": "e55d188c899f5339" },
+  { "seed": 4503599637370495, "maxTime": 10000, "fixed": false, "failed": false, "steps": 1886, "leaders_elected": 3, "hash": "5a1c36c30e358b8b" },
+  { "seed": 4503599637370495, "maxTime": 10000, "fixed": true, "failed": false, "steps": 1886, "leaders_elected": 3, "hash": "11a7ca5e3be6f653" }
+]
