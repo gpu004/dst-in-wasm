@@ -32,12 +32,17 @@ Deterministic simulation testing (DST) on Cloudflare Durable Objects: a determin
 rustup toolchain install   # the version pinned in rust-toolchain.toml
 npm ci
 npm run check      # typecheck, clippy, sim tests, wasm build, then the Node tests; stops at the first failure
+npm run verify     # runs campaigns and replays on a local Worker and compares them with the wasm run in Node
 npm run dev        # builds the wasm, then `cf dev` on http://localhost:5173
 npm run deploy     # runs check, then `cf deploy`
 ```
 
-Needs the Node version in `.nvmrc` and [rustup](https://rustup.rs). CI runs the first three commands on pull requests
+Needs the Node version in `.nvmrc` and [rustup](https://rustup.rs). CI runs the first four commands on pull requests
 and pushes to `main`.
+
+`npm run verify -- --url https://dst-in-wasm.example.workers.dev` checks a Worker that is already running, local or deployed,
+against this checkout. Use it with `npm run dev`'s origin while that is running, because Vite allows one dev server per checkout. For the same reason, run one `verify` at a time.
+Both forms exit 0 only if every check passes, and write `evidence/`: `verdict.json`, the campaigns, two traces and the logs.
 
 API: `POST /api/campaigns {totalSeeds, parallelism, chunk, startSeed, maxTime, fixed}`,
 `GET /api/campaigns/:id`, `GET /api/replay?seed=N&maxTime=MS&fixed=0|1&on=NAME` (`on` picks the Explorer).

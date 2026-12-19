@@ -9,6 +9,7 @@
     "typecheck": "cf workers types && tsc -p . && tsc -p test",
     "test": "npm run build:wasm && node --test 'test/*.test.ts'",
     "check": "npm run typecheck && npm run lint:sim && npm run test:sim && npm test",
+    "verify": "node test/verify.ts",
     "dev": "npm run build:wasm && cf dev",
     "deploy": "npm run check && cf deploy"
   },
